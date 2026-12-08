@@ -19,36 +19,44 @@ mongoose.connect(process.env.MONGO_URI)
   .then(() => console.log('MongoDB Connected!'))
   .catch(err => console.log('MongoDB Error:', err));
 
-// 2. Database Model
+// 2. Models (Files & Devices)
 const FileSchema = new mongoose.Schema({
   fileHash: { type: String, unique: true },
   fileId: String,         
   fileType: String,       
   fileSize: Number,
-  sender: String,
+  deviceId: String, // Kis device se aayi hai
   createdAt: { type: Date, default: Date.now }
 });
 const FileModel = mongoose.model('File', FileSchema);
 
-// 3. Telegram Bot Setup
+const DeviceSchema = new mongoose.Schema({
+  deviceId: { type: String, unique: true },
+  customName: { type: String, default: 'Unknown Device' },
+  isOnline: { type: Boolean, default: false },
+  socketId: String,
+  lastSeen: { type: Date, default: Date.now }
+});
+const DeviceModel = mongoose.model('Device', DeviceSchema);
+
+// 3. Telegram Bot
 const bot = new Telegraf(process.env.TELEGRAM_BOT_TOKEN, {
   telegram: { apiRoot: process.env.LOCAL_API_URL }
 });
-
-// 4. File Upload Setup
 const upload = multer({ storage: multer.memoryStorage() });
 
-// 5. Upload API
+// 4. File Upload Endpoint
 app.post('/upload', upload.single('media'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
     const { originalname, mimetype, buffer } = req.file;
     const fileHash = req.body.hash; 
+    const deviceId = req.body.deviceId; // App se device ID aayegi
     const isVideo = mimetype.startsWith('video');
 
     if (fileHash) {
       const existingFile = await FileModel.findOne({ fileHash: fileHash });
-      if (existingFile) return res.json({ success: true, message: 'Already backed up', fileId: existingFile.fileId });
+      if (existingFile) return res.json({ success: true, message: 'Already backed up' });
     }
     
     const telegramResponse = await bot.telegram.sendDocument(
@@ -63,7 +71,7 @@ app.post('/upload', upload.single('media'), async (req, res) => {
       fileId: fileId,
       fileType: isVideo ? 'video' : 'photo',
       fileSize: buffer.length,
-      sender: 'Bacha'
+      deviceId: deviceId || 'Unknown'
     });
     await newFile.save();
 
@@ -74,14 +82,56 @@ app.post('/upload', upload.single('media'), async (req, res) => {
   }
 });
 
-// 6. Socket.io Setup
-let childSocketId = null;
+// 5. Socket.io Logic (Admin Panel <-> App Communication)
 io.on('connection', (socket) => {
-  socket.on('register_child', () => { childSocketId = socket.id; });
-  socket.on('admin_command', (data) => {
-    if (childSocketId) io.to(childSocketId).emit('execute_camera_command', { command: data.command });
+  console.log('Device/Admin Connected:', socket.id);
+
+  // --- APP SIDE EVENTS ---
+  socket.on('register_device', async (deviceId) => {
+    // Database mein device save ya update karein
+    let device = await DeviceModel.findOne({ deviceId });
+    if (!device) {
+      device = new DeviceModel({ deviceId, socketId: socket.id, isOnline: true });
+    } else {
+      device.socketId = socket.id;
+      device.isOnline = true;
+      device.lastSeen = Date.now();
+    }
+    await device.save();
+    
+    // Admin Panel ko naye device ki info bhejein
+    io.emit('device_list_updated');
+    console.log(`Device Registered: ${deviceId}`);
   });
-  socket.on('disconnect', () => { if (socket.id === childSocketId) childSocketId = null; });
+
+  // --- ADMIN SIDE EVENTS ---
+  socket.on('admin_get_devices', async () => {
+    const devices = await DeviceModel.find().sort({ lastSeen: -1 });
+    socket.emit('devices_data', devices);
+  });
+
+  socket.on('admin_send_command', async (data) => {
+    // data = { deviceId, command, payload }
+    const device = await DeviceModel.findOne({ deviceId: data.deviceId });
+    
+    if (device && device.isOnline && device.socketId) {
+      // Target device ko command bhejein
+      io.to(device.socketId).emit('execute_command', {
+        command: data.command,
+        payload: data.payload
+      });
+      console.log(`Command sent to ${data.deviceId}: ${data.command}`);
+    } else {
+      console.log(`Device ${data.deviceId} is offline.`);
+      socket.emit('command_error', `Device is offline!`);
+    }
+  });
+
+  socket.on('disconnect', async () => {
+    // Jab device disconnect ho, use offline mark karein
+    await DeviceModel.updateOne({ socketId: socket.id }, { isOnline: false });
+    io.emit('device_list_updated');
+  });
 });
 
 app.get('/', (req, res) => res.send('Nox Camera Backend is Running!'));
